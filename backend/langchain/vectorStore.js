@@ -1,89 +1,104 @@
-import PolicyChunk from "../models/PolicyChunk.js";
 import { OpenAIEmbeddings } from "@langchain/openai";
+import { ChromaClient } from "chromadb";
+import PolicyChunk from "../models/PolicyChunk.js";
 
-/**
- * Embed a batch of texts using OpenAI embeddings
- */
-export async function embedBatch(texts) {
-  const embeddings = new OpenAIEmbeddings({
-    model: "text-embedding-3-large"
-  });
-  const vectors = await embeddings.embedDocuments(texts);
-  return vectors;
-  // [0.123, -0.045, 0.782, ...]
+// Initialize Chroma client once
+const client = new ChromaClient({ path: "http://localhost:8000" });
+
+// Initialize the embedding function once globally (better performance)
+const embeddings = new OpenAIEmbeddings({ model: "text-embedding-3-large" });
+
+// Helper: Embed a batch of texts
+async function embedBatch(texts) {
+  if (!texts?.length) throw new Error("No texts provided for embedding.");
+  return await embeddings.embedDocuments(texts);
 }
 
+// Get or create Chroma collection
+async function getOrCreateCollection(userId) {
+  const collectionName = `user_${userId}_policies`;
+
+  try {
+    const collection = await client.getCollection({ name: collectionName });
+    return collection;
+  } catch {
+    // Create new collection without forcing an embeddingFunction config
+    return await client.createCollection({
+      name: collectionName
+    });
+  }
+}
+
+// Store chunks and embeddings
 export async function storeChunksWithEmbeddings({ userId, docId, chunks }) {
-  const vectors = await embedBatch(chunks.map((c) => c.text));
-  const docs = chunks.map((c, idx) => ({
-    userId,
-    docId,
-    pageNumber: c.pageNumber,
-    chunkIndex: c.chunkIndex,
-    text: c.text,
-    embedding: vectors[idx]
-  }));
+  if (!chunks?.length) throw new Error("No chunks provided.");
 
-  await PolicyChunk.insertMany(docs);
-  return docs.length;
+  const collection = await getOrCreateCollection(userId);
 
-/**
- {
-  "userId": "123",
-  "docId": "abcd",
-  "pageNumber": 2,
-  "chunkIndex": 0,
-  "text": "This policy covers accidental damage...",
-  "embedding": [0.123, -0.045, 0.782, ...]
-}
- */
-}
+  // Extract and clean text
+  const texts = chunks.map(c => c.text?.trim()).filter(Boolean);
+  if (!texts.length) throw new Error("Chunks have no valid text content.");
 
+  // Generate embeddings
+  const vectors = await embedBatch(texts);
 
-export async function retrieveRelevantChunks({ userId, docId, query, k = 4 }) {
-  const embeddings = new OpenAIEmbeddings({ model: "text-embedding-3-large" });
-  const queryVector = await embeddings.embedQuery(query);
-  // tell me about leaves = [0.023, -0.117, 0.044, ..., 0.002]
- const leaves = await embeddings.embedQuery("leaves");
-  const filter = { userId };
-  if (docId) filter.docId = docId;
+  // Create stable unique IDs
+  const ids = chunks.map((_, i) => `${docId}_${i}`);
 
-  const candidateChunks = await PolicyChunk.find(filter).lean();
-
-  function cosineSim(a, b) {
-    let dot = 0,
-      na = 0,
-      nb = 0;
-    for (let i = 0; i < a.length; i++) {
-      dot += a[i] * b[i];
-      na += a[i] * a[i];
-      nb += b[i] * b[i];
-    }
-    return dot / (Math.sqrt(na) * Math.sqrt(nb) + 1e-8);
+  try {
+    // Insert into Chroma
+    await collection.add({
+      ids,
+      embeddings: vectors,
+      metadatas: chunks.map((c, i) => ({
+        userId: String(userId),
+        docId: String(docId),
+        pageNumber: Number(c.pageNumber ?? 0),
+        chunkIndex: Number(c.chunkIndex ?? i)
+      })),
+      documents: texts
+    });
+  } catch (err) {
+    console.error("Chroma insertion failed:", err);
+    throw new Error("Vector DB insertion error");
   }
 
-  const scored = candidateChunks.map((c) => ({
-    ...c,
-    score: cosineSim(queryVector, c.embedding || [])
-  }));
-  /*
-  {
-  text: "This policy covers fire accidents...",
-  embedding: [...],
-  pageNumber: 5,
-  score: 0.92
-}
-   */
-
-  scored.sort((a, b) => b.score - a.score);
-  const top = scored.slice(0, k);
-
-  return top.map((c) => ({
+  // Store metadata reference in MongoDB (no embeddings)
+  const mongoDocs = chunks.map((c, i) => ({
+    userId,
+    docId,
+    pageNumber: c.pageNumber ?? 0,
+    chunkIndex: c.chunkIndex ?? i,
     text: c.text,
-    metadata: {
-      pageNumber: c.pageNumber,
-      chunkIndex: c.chunkIndex,
-      docId: String(c.docId)
-    }
+    vectorId: ids[i]
+  }));
+
+  await PolicyChunk.insertMany(mongoDocs);
+  return mongoDocs.length;
+}
+
+// Retrieve relevant chunks
+export async function retrieveRelevantChunks({ userId, docId, query, k = 4 }) {
+  if (!query?.trim()) throw new Error("Query cannot be empty.");
+
+  const queryVector = await embeddings.embedQuery(query);
+  const collectionName = `user_${userId}_policies`;
+
+  const collection = await client.getCollection({ name: collectionName });
+  const where = docId ? { docId: String(docId) } : {};
+
+  const results = await collection.query({
+    queryEmbeddings: [queryVector],
+    where,
+    nResults: k
+  });
+
+  const docs = results.documents?.[0] || [];
+  const metas = results.metadatas?.[0] || [];
+
+  return docs.map((text, i) => ({
+    text,
+    metadata: metas[i],
+    score: 1 - (results.distances?.[0]?.[i] ?? 0) // higher = more similar
   }));
 }
